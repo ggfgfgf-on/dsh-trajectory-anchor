@@ -92,9 +92,9 @@ installed twice.
 
 ## Compatibility
 
-- **DSH**: `>=0.2.0-rc.2 <0.3.0`, declared in `engines.dsh`; per-release
-  records live in `dsh.compatibility.dshReleases` and the evidence behind them
-  in `docs/store-compatibility.md`.
+- **DSH**: `>=0.2.0-rc.2 <0.4.0`, declared in `engines.dsh`; per-release
+  records (0.2.x and 0.3.0-rc.2) live in `dsh.compatibility.dshReleases` and
+  the evidence behind them in `docs/store-compatibility.md`.
 - **Node.js**: `>=22.19` (`engines.node`).
 - **Systems**: the runtime is pure JavaScript; no native build step.
 - Fresh install needs zero configuration; all 21 keys are optional.
