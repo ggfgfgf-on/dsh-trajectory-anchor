@@ -1,6 +1,6 @@
 # dsh-trajectory-anchor
 
-Self-contained DeepSeek Harness bundle (v0.5.2). It observes one agent's
+Self-contained DeepSeek Harness bundle (v0.5.3). It observes one agent's
 trajectory, anchors the first round, and speaks exactly two kinds of
 behavioral reminders. It deliberately does **not** promise effects: every
 mechanism that was ever measured and found null / low-precision /

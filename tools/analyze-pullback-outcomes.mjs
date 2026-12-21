@@ -95,15 +95,15 @@ function fisherGreater(a, b, c, d) {
   return Math.min(1, p)
 }
 
-/** 对一组行做两臂比较；任一条臂为空 ⇒ null（无法估计）。 */
-function compareRows(list) {
+/** 对一组行做两臂比较；任一条臂为空 ⇒ null（无法估计）。predicate 默认 L1 good。 */
+function compareRows(list, predicate = good) {
   const byArm = { intervened: [], control: [] }
   for (const r of list) byArm[armOf(r)].push(r)
   if (byArm.intervened.length === 0 || byArm.control.length === 0) return null
-  const rateOf = (a) => (byArm[a].length ? byArm[a].filter(good).length / byArm[a].length : null)
-  const a = byArm.intervened.filter(good).length
+  const rateOf = (a) => (byArm[a].length ? byArm[a].filter(predicate).length / byArm[a].length : null)
+  const a = byArm.intervened.filter(predicate).length
   const b = byArm.intervened.length - a
-  const c = byArm.control.filter(good).length
+  const c = byArm.control.filter(predicate).length
   const d = byArm.control.length - c
   return {
     intervened: { n: byArm.intervened.length, goodRate: rateOf('intervened') },
@@ -187,6 +187,117 @@ else if (looMaxP !== null && looMaxP > 0.05) {
 } else if (rate < minImprove) { verdict = 'FAIL'; verdictReason = `显著但绝对产出率不足（${(rate * 100).toFixed(1)}% < ${(minImprove * 100).toFixed(0)}%）` }
 else { verdict = 'PASS-online'; verdictReason = `干预臂显著更好（+${cmp.effectPP.toFixed(1)}pp，单侧 p=${cmp.oneSidedP.toFixed(3)}，留一最大 p=${looMaxP === null ? 'n/a' : looMaxP.toFixed(3)}，分层 ${strata.length} 组无矛盾）` }
 
+// ── L2'（确认即恢复）成功口径：按确认原因定义恢复，单独门禁 ──────────────────
+// 新口径字段由运行时 v2 行提供；旧行缺字段 ⇒ 单列 legacy，不混入判定（也不丢弃）。
+const RE_METRIC_FIELDS = ['repeatCorrectionsAfter', 'repeatUnknownToolsAfter', 'passedVerifyAfter', 'doneClaimedAfter', 'unverifiedCodeEditsAfter']
+const isReanchorScorable = (r) => RE_METRIC_FIELDS.every((k) => k in r && r[k] !== undefined)
+const reReasonOf = (r) => String(r.reason || '').replace(/^confirm-/, '')
+/** 按确认原因定义恢复：
+ *   user-correction → 触发后不再出现用户纠偏
+ *   unknown-tool    → 触发后不再出现 unknown-tool
+ *   verify-failed   → 触发后最后一次验证通过
+ *   共同要求：触发后至少有一次验证或完成宣告，且触发后无未验证代码改动。 */
+function reanchorGood(r) {
+  const hasAction = Number(r.verifiesAfterPullback) > 0 || r.doneClaimedAfter === true
+  const noUnverified = r.unverifiedCodeEditsAfter === 0
+  const why = reReasonOf(r)
+  let recovered = false
+  if (why === 'user-correction') recovered = r.repeatCorrectionsAfter === 0
+  else if (why === 'unknown-tool') recovered = r.repeatUnknownToolsAfter === 0
+  else if (why === 'verify-failed') recovered = r.passedVerifyAfter === true
+  return hasAction && noUnverified && recovered
+}
+const reanchorScorable = reanchorRows.filter(isReanchorScorable)
+const reanchorLegacy = reanchorRows.filter((r) => !isReanchorScorable(r))
+const reanchorSessions = [...new Set(reanchorScorable.map((r) => r.sessionId))]
+const reanchorRate = reanchorScorable.length ? reanchorScorable.filter(reanchorGood).length / reanchorScorable.length : 0
+const cmpRe = compareRows(reanchorScorable, reanchorGood)
+let reLooMaxP = null
+let reLooWorstSession = null
+if (cmpRe && reanchorSessions.length > 1) {
+  reLooMaxP = 0
+  for (const s of reanchorSessions) {
+    const rest = reanchorScorable.filter((r) => r.sessionId !== s)
+    const c2 = compareRows(rest, reanchorGood)
+    const p = c2 ? c2.oneSidedP : 1
+    if (p > reLooMaxP) { reLooMaxP = p; reLooWorstSession = s }
+  }
+}
+const reRateOfRow = (r) => (Number.isFinite(r.controlRate) ? String(r.controlRate) : 'unspecified')
+const reStrataKeys = [...new Set(reanchorScorable.map(reRateOfRow))]
+const reStrata = []
+let reStratumContradiction = null
+for (const k of reStrataKeys) {
+  const sub = reanchorScorable.filter((r) => reRateOfRow(r) === k)
+  const byArm = { intervened: 0, control: 0 }
+  for (const r of sub) byArm[armOf(r)] += 1
+  const c = compareRows(sub, reanchorGood)
+  const big = Boolean(c) && byArm.intervened >= 2 && byArm.control >= 2
+  const entry = {
+    rate: k, n: sub.length, intervened: byArm.intervened, control: byArm.control,
+    goodRateIntervened: c ? c.intervened.goodRate : null,
+    goodRateControl: c ? c.control.goodRate : null,
+    effectPP: c ? c.effectPP : null,
+    oneSidedP: c ? c.oneSidedP : null,
+    gating: big,
+    contradicts: big && c.effectPP <= 0,
+  }
+  reStrata.push(entry)
+  if (entry.contradicts && !reStratumContradiction) reStratumContradiction = entry
+}
+const reanchorByReason = {}
+for (const r of reanchorScorable) {
+  const k = reReasonOf(r) || 'unspecified'
+  if (!reanchorByReason[k]) {
+    reanchorByReason[k] = {
+      intervened: { n: 0, good: 0, goodRate: null },
+      control: { n: 0, good: 0, goodRate: null },
+    }
+  }
+  const a = armOf(r)
+  reanchorByReason[k][a].n += 1
+  if (reanchorGood(r)) reanchorByReason[k][a].good += 1
+}
+for (const v of Object.values(reanchorByReason)) {
+  for (const a of ['intervened', 'control']) {
+    v[a].goodRate = v[a].n > 0 ? Number((v[a].good / v[a].n).toFixed(4)) : null
+  }
+}
+let reanchorVerdict = 'FAIL'
+let reanchorVerdictReason = ''
+if (reanchorScorable.length < minSamples) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = `可判定观测单元 ${reanchorScorable.length} < ${minSamples}`
+    + (reanchorLegacy.length > 0 ? `（另有 ${reanchorLegacy.length} 条旧行缺 L2' 结局字段，单列不计入）` : '')
+} else if (reanchorSessions.length < minSessions) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = `会话数 ${reanchorSessions.length} < ${minSessions}（独立性在会话层）`
+} else if (!cmpRe) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = '只有单臂（无对照数据）⇒ 无法估计效果'
+} else if (cmpRe.effectPP <= 0) {
+  reanchorVerdict = 'FAIL'
+  reanchorVerdictReason = `干预臂并不更好（${cmpRe.effectPP.toFixed(1)}pp）`
+} else if (cmpRe.oneSidedP > 0.05) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = `方向为正但未显著（单侧 p=${cmpRe.oneSidedP.toFixed(3)}）`
+} else if (reLooMaxP !== null && reLooMaxP > 0.05) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = `去掉会话 ${reLooWorstSession} 后不再显著（留一最大 p=${reLooMaxP.toFixed(3)}）`
+} else if (reStratumContradiction) {
+  reanchorVerdict = 'INSUFFICIENT'
+  reanchorVerdictReason = `分层方向矛盾：控制率 ${reStratumContradiction.rate} 上干预并不更好（${reStratumContradiction.effectPP.toFixed(1)}pp）`
+} else if (reanchorRate < minImprove) {
+  reanchorVerdict = 'FAIL'
+  reanchorVerdictReason = `显著但绝对产出率不足（${(reanchorRate * 100).toFixed(1)}% < ${(minImprove * 100).toFixed(0)}%）`
+} else {
+  reanchorVerdict = 'PASS-online'
+  reanchorVerdictReason = `干预臂显著更好（+${cmpRe.effectPP.toFixed(1)}pp，单侧 p=${cmpRe.oneSidedP.toFixed(3)}，留一最大 p=${reLooMaxP === null ? 'n/a' : reLooMaxP.toFixed(3)}，分层 ${reStrata.length} 组无矛盾）`
+}
+const reanchorLegacyNote = reanchorLegacy.length > 0
+  ? `旧行 ${reanchorLegacy.length} 条缺 L2' 结局字段（修复前版本写入；其 controlRate 还统一误记为 pullbackControlRate=0.5，实际随机率按旧配置 0.2 理解），单列保留、不进入新口径判定。`
+  : null
+
 const artifact = {
   generatedAtUtc: new Date().toISOString(),
   expiresAtUtc: new Date(Date.now() + days * 24 * 3600 * 1000).toISOString(), // time-ok: artifact-expiry
@@ -222,13 +333,30 @@ const artifact = {
     claimedUnverifiedAfterRate: rows.length ? Number((rows.filter((r) => r.claimedUnverifiedAfter === true).length / rows.length).toFixed(4)) : null,
   },
   armCounts: rows.reduce((a, r) => { const k = armOf(r); a[k] = (a[k] || 0) + 1; return a }, {}),
-  // L2'（确认即恢复）的效果：**单独一组**，同样的 Fisher 口径，样本够了才能谈它自己的门
+  // L2'（确认即恢复）：独立口径与独立门禁（不与 L1 的 verdict 混算）
   reanchor: {
     rows: reanchorRows.length,
-    sessions: [...new Set(reanchorRows.map((r) => r.sessionId))].length,
-    armCounts: reanchorRows.reduce((a, r) => { const k = armOf(r); a[k] = (a[k] || 0) + 1; return a }, {}),
-    comparison: compareRows(reanchorRows),
-    note: '由确认信号（用户纠正 / unknown-tool / 验证未通过）触发的重锚定；与 L1 提醒分开统计。',
+    scorableRows: reanchorScorable.length,
+    legacyRows: reanchorLegacy.length,
+    sessions: reanchorSessions.length,
+    armCounts: reanchorScorable.reduce((a, r) => { const k = armOf(r); a[k] = (a[k] || 0) + 1; return a }, {}),
+    legacyArmCounts: reanchorLegacy.reduce((a, r) => { const k = armOf(r); a[k] = (a[k] || 0) + 1; return a }, {}),
+    comparison: cmpRe,
+    verdict: reanchorVerdict,
+    verdictReason: reanchorVerdictReason,
+    sensitivity: { looMaxP: reLooMaxP, looWorstSession: reLooWorstSession },
+    rateStrata: {
+      rates: reStrataKeys,
+      mixed: reStrataKeys.length > 1,
+      perRate: reStrata,
+      contradiction: reStratumContradiction ? { rate: reStratumContradiction.rate, effectPP: reStratumContradiction.effectPP } : null,
+    },
+    effectiveness: {
+      recoveredRate: Number(reanchorRate.toFixed(4)),
+      byReason: reanchorByReason,
+    },
+    legacyNote: reanchorLegacyNote,
+    note: '由确认信号（用户纠正 / unknown-tool / 验证未通过）触发的重锚定；按确认原因定义恢复（见 reanchorGood），与 L1 分开门禁。',
   },
   actionsSeen: [...new Set(allRows.map((r) => r.action || 'pullback'))],
   synthetic: synth !== null,
@@ -256,4 +384,10 @@ if (cmp) {
   console.log('对照：**只有单臂** ⇒ 无法估计效果（需要 pullbackControlRate > 0 攒对照数据）')
 }
 console.log(`verdict=${verdict}（${verdictReason}）`)
+console.log(`L2' reanchor：可判定 ${reanchorScorable.length} / 旧行 ${reanchorLegacy.length}，会话 ${reanchorSessions.length}，verdict=${reanchorVerdict}（${reanchorVerdictReason}）`)
+if (cmpRe) {
+  console.log(`  L2' 对照：干预臂 ${(cmpRe.intervened.goodRate * 100).toFixed(1)}%（n=${cmpRe.intervened.n}） vs 对照臂 ${(cmpRe.control.goodRate * 100).toFixed(1)}%（n=${cmpRe.control.n}）`
+    + `  效应 ${cmpRe.effectPP >= 0 ? '+' : ''}${cmpRe.effectPP.toFixed(1)}pp  单侧 p=${cmpRe.oneSidedP.toFixed(4)}`)
+}
+if (reanchorLegacyNote) console.log(`  L2' 旧行说明：${reanchorLegacyNote}`)
 console.log(`产物：${outPrefix}.json`)

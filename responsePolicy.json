@@ -1,7 +1,7 @@
 {
   "generatedAtUtc": "2026-10-11T21:51:36.374Z",
   "scope": {
-    "pluginVersion": "0.5.1",
+    "pluginVersion": "0.5.3",
     "release": "B3-calibration",
     "taskFamily": "dsh-sessions"
   },

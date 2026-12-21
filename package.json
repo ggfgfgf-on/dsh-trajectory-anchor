@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ext/trajectory-anchor",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Self-contained DeepSeek Harness bundle: first-round trajectory anchoring (assembly-derived bootstrap tool surface + Minimal persona + context suppression), per-step trajectory scoring with an append-only audit log, and two informational behavioral reminders (L1 pullback, L2' confirm-reanchor). Zero community-plugin dependencies.",
   "type": "module",
   "main": "index.js",

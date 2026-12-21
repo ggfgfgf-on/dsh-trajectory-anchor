@@ -618,7 +618,26 @@ if (!/full catalog exposed/.test(src)) {
   if (/rec\.chunkIdx = \(rec\.chunkIdx \|\| 0\) \+ 1/.test(src) && !/adoptAuditFiles/.test(src)) {
     problems.push('块序号仍从 1 重新数（每次重启覆写上一轮的块）')
   }
-  for (const s of ['test-pullback-arms.mjs', 'test-audit-durability.mjs', 'test-pullback-evidence.mjs']) {
+  // ⑤d PTC 嵌套观测（2026-12 主功能缺口）：run_code 工作流下只监听顶层 tool/call ⇒ edits 恒 0。
+  if (!/event\.type === 'tool\/ptc-dispatch-start'/.test(src) || !/event\.type === 'tool\/ptc-dispatch'/.test(src)) {
+    problems.push('PTC 嵌套事件没有进入任务信号捕获（run_code 工作流下 L1 永远 edits=0）')
+  }
+  if (!/if \(name === 'run_code'\) return/.test(src)) {
+    problems.push('run_code 根调用仍被当成 shell 命令做验证识别（会把整段 JS 代码误判成验证）')
+  }
+  if (!/function ptcDispatchFailed\(data\)/.test(src) || !/retractArm\(rec, \{ type: 'tool\/ptc-dispatch'/.test(src)) {
+    problems.push('PTC 子调用缺少与 tool/result 对称的失败撤回')
+  }
+  if (!/function consumeVerifyResult\(rec, key, fallbackKey/.test(src)) {
+    problems.push('验证结果仍按 turn#step 配对（PTC 同一步多次验证会撞键）')
+  }
+  {
+    const ptcCore = resolve(toolsDir, 'task-anchor-core.mjs')
+    if (!existsSync(ptcCore) || !/name === 'apply_patch'/.test(readFileSync(ptcCore, 'utf8'))) {
+      problems.push('apply_patch 补丁头路径未解析（PTC 常用写工具会被漏检）')
+    }
+  }
+  for (const s of ['test-pullback-arms.mjs', 'test-audit-durability.mjs', 'test-pullback-evidence.mjs', 'test-ptc-observation.mjs']) {
     if (!existsSync(resolve(toolsDir, s))) problems.push(`缺少 ${s}（这些纪律没有套件守）`)
   }
   const loop = resolve(toolsDir, 'auto-loop.mjs')
@@ -785,6 +804,11 @@ if (!/full catalog exposed/.test(src)) {
   if (!/function markTrigger\(rec, arm, reason, turn, step, action = 'pullback'\)/.test(src)) {
     problems.push('markTrigger 没有 action 参数（两种动作必须走同一入口但可区分）')
   }
+  // ⑤a 控制率分层标识必须按动作取：L2' 的对照率是 reanchorConfirmControlRate，不是 pullbackControlRate。
+  if (!/const act = action === 'reanchor' \? 'reanchor' : 'pullback'/.test(src)
+    || !/const rate = act === 'reanchor' \? CONFIG\.reanchorConfirmControlRate : CONFIG\.pullbackControlRate/.test(src)) {
+    problems.push('markTrigger 没有按动作选择控制率（reanchor 行会被错记成 pullbackControlRate）')
+  }
   // ⑥ 可测性跟着执行器走：只开确认路径时也必须落盘
   if (!/CONFIG\.pullbackEnabled !== true && CONFIG\.reanchorOnConfirm !== true/.test(src)) {
     problems.push('只开确认路径（L1 关）时效果不会被落盘 ⇒ 那条路径的效果永远测不出来')
@@ -796,7 +820,18 @@ if (!/full catalog exposed/.test(src)) {
     if (!/r\.action === 'reanchor'/.test(a)) problems.push('分析器没有把 reanchor 行分出来')
     if (!/reanchor: \{/.test(a)) problems.push('分析器没有单独报 reanchor 的效果')
   }
-  for (const s of ['test-reanchor-confirm.mjs']) {
+  // ⑧ L2' 结局原料 + 按确认原因恢复的独立门禁（旧行必须单列）
+  for (const f of ['repeatCorrectionsAfter', 'repeatUnknownToolsAfter', 'passedVerifyAfter', 'doneClaimedAfter', 'unverifiedCodeEditsAfter']) {
+    if (!new RegExp(f).test(src)) problems.push(`L2' outcome 缺结局字段 ${f}`)
+  }
+  if (!/function reanchorOutcomeWindow\(rec, trig\)/.test(src)) problems.push("L2' 结局窗口没有单一实现")
+  if (existsSync(an)) {
+    const a2 = readFileSync(an, 'utf8')
+    if (!/function reanchorGood\(r\)/.test(a2)) problems.push("L2' 没有独立成功口径 reanchorGood")
+    if (!/reanchorVerdict/.test(a2)) problems.push("L2' 没有独立门禁/判定（只做描述性统计不能出结论）")
+    if (!/legacyRows/.test(a2)) problems.push("L2' 旧行没有单列（旧数据不能被静默丢弃或混入新口径）")
+  }
+  for (const s of ['test-reanchor-confirm.mjs', 'test-ptc-observation.mjs']) {
     if (!existsSync(resolve(toolsDir, s))) problems.push(`缺少 ${s}`)
   }
   const loop4 = resolve(toolsDir, 'auto-loop.mjs')

@@ -65,7 +65,7 @@ if (!runTests) {
   const suites = [
     'check-invariants.mjs', 'test-runtime-lexicon.mjs', 'test-anchor-contract.mjs',
     'test-pullback.mjs', 'test-pullback-arms.mjs', 'test-pullback-evidence.mjs',
-    'test-reanchor-confirm.mjs', 'test-drift-label.mjs', 'test-task-anchor.mjs', 'test-anchor-switch.mjs',
+    'test-reanchor-confirm.mjs', 'test-ptc-observation.mjs', 'test-drift-label.mjs', 'test-task-anchor.mjs', 'test-anchor-switch.mjs',
     'test-ledger-semantics.mjs', 'test-audit-durability.mjs', 'test-context-suppression.mjs', 'replay-interventions.mjs', 'replay-facts.mjs',
   ]
   for (const s of suites) {

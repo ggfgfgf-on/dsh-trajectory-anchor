@@ -298,6 +298,18 @@ export function pathsFromCallStrict(name, args) {
     if (typeof v === 'string' && looksLikePath(v)) out.push(v)
   }
   if (Array.isArray(a.paths)) for (const p of a.paths) if (typeof p === 'string' && looksLikePath(p)) out.push(p)
+  // apply_patch 的参数是整段补丁文本：路径在 *** Add/Update/Delete File: 与 *** Move to: 行。
+  // 只收 looksLikePath 认可的形态（保守：宁可漏检，也不把裸文件名误判成越界写）。
+  if (name === 'apply_patch') {
+    for (const key of ['input', 'patch']) {
+      const text = a[key]
+      if (typeof text !== 'string' || text.length === 0) continue
+      for (const m of text.matchAll(/^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm)) {
+        const p = m[1].replace(/^["']|["']$/g, '').trim()
+        if (looksLikePath(p)) out.push(p)
+      }
+    }
+  }
   return out
 }
 

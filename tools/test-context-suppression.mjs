@@ -43,12 +43,23 @@ console.warn = (...a) => { warnings.push(a.join(' ')) }
 /** systemPrompt 服务桩：记录 section/suppress 调用与 dispose 次数，可注入 dispose 失败。 */
 function makeSystemPrompt(opts = {}) {
   const calls = { section: [], suppressRuntimeContext: 0, personaDisposed: 0, runtimeContextDisposed: 0, errorsOwnedCalls: 0 }
+  // 按 DSH 的系统提示段语义维护同名覆盖：同 name 后注册覆盖前一个，
+  // dispose 后恢复被覆盖的定义。不同 name 的 complete 段会并存。
+  const sections = new Map((opts.initialSections ?? []).map((s) => [s.name, { ...s }]))
   const svc = {
     calls,
+    sections,
     section(s) {
-      calls.section.push({ ...s })
+      const entry = { ...s }
+      calls.section.push(entry)
+      const prior = sections.get(s.name)
+      sections.set(s.name, entry)
       return () => {
         if (opts.failPersonaDispose) { calls.errorsOwnedCalls++; throw new Error('persona dispose failed') }
+        if (sections.get(s.name) === entry) {
+          if (prior === undefined) sections.delete(s.name)
+          else sections.set(s.name, prior)
+        }
         calls.personaDisposed++
       }
     },
@@ -112,10 +123,12 @@ await boot({ suppressContextOnBootstrap: true, gateEnabled: true })
   step(session, 1)
   const row = await rowOf('ctx-on')
   check('① 锚定会话在 bootstrap 期抑制生效', row.contextSuppressed === true, String(row.contextSuppressed))
-  check('① 抑制的两个动作都真的发生了（persona 段被替换 + runtime context 被摘）',
-    systemPromptSvc.calls.section.length === 1 && systemPromptSvc.calls.section[0].name === 'persona'
+  check('① 抑制的两个动作都真的发生了（同名覆盖 persona 段 + runtime context 被摘）',
+    systemPromptSvc.calls.section.length === 1
+    && systemPromptSvc.calls.section[0].name === 'deployment:persona-prefix'
+    && systemPromptSvc.calls.section[0].complete === true
     && systemPromptSvc.calls.suppressRuntimeContext === 1,
-    JSON.stringify(systemPromptSvc.calls.section.map((s) => s.name)))
+    JSON.stringify(systemPromptSvc.calls.section.map((s) => ({ name: s.name, complete: s.complete }))))
   check('① 替换文本就是配置的 bootstrap persona（逐字）',
     systemPromptSvc.calls.section[0].text === 'You are a helpful software engineer assistant.',
     JSON.stringify(String(systemPromptSvc.calls.section[0].text).slice(0, 50)))
@@ -160,6 +173,35 @@ await boot({ suppressContextOnBootstrap: true, gateEnabled: true })
   check('②b 兜底路径同样真的调用了 disposer',
     systemPromptSvc.calls.personaDisposed === 1 && systemPromptSvc.calls.runtimeContextDisposed === 1,
     JSON.stringify({ p: systemPromptSvc.calls.personaDisposed, r: systemPromptSvc.calls.runtimeContextDisposed }))
+}
+
+// ── ⑥ 回归：预设 persona 本身就是 complete（如 chat 预设）──────────────────
+// 旧实现另起 `persona` 完整段，DSH 会报 multiple complete prompt sections。
+// 必须同名覆盖 `deployment:persona-prefix`，晋升释放后再恢复预设原定义。
+{
+  const presetPersona = {
+    name: 'deployment:persona-prefix', order: 0,
+    text: '该助手为DeepSeek，由深度求索公司创造。', complete: true,
+  }
+  await boot({ suppressContextOnBootstrap: true, gateEnabled: true, maxBootstrapSteps: 2 },
+    { initialSections: [presetPersona] })
+  const { session } = adoptAnchored('ctx-chat-complete')
+  const during = [...systemPromptSvc.sections.values()]
+  const completeDuring = during.filter((s) => s.complete === true)
+  check('⑥ 预设 persona 已 complete 时，锚定段同名覆盖而不是并存（只有一个 complete）',
+    completeDuring.length === 1
+    && completeDuring[0].name === 'deployment:persona-prefix'
+    && completeDuring[0].text === 'You are a helpful software engineer assistant.',
+    JSON.stringify(completeDuring))
+  check('⑥ 没有留下第二个完整段',
+    during.filter((s) => s.name !== 'deployment:persona-prefix').every((s) => s.complete !== true),
+    JSON.stringify(during.map((s) => ({ name: s.name, complete: s.complete }))))
+  armGate(session)
+  step(session, 1)
+  const restored = [...systemPromptSvc.sections.values()].filter((s) => s.complete === true)
+  check('⑥ 晋升释放后，预设的完整 persona 原样恢复',
+    restored.length === 1 && restored[0].text === presetPersona.text,
+    JSON.stringify(restored))
 }
 
 // ── ③ 反向对照：服务不可用 ⇒ **不抑制**（fail-open）─────────────────────────

@@ -117,6 +117,7 @@ await boot({ pullbackEnabled: true, pullbackControlRate: 1, pullbackOutcomePath:
   check('① 对照臂触发 ⇒ 落一行', rows.length === 1, `rows=${rows.length}`)
   const r0 = rows[0] || {}
   check('① 该行 arm=control 且 intervened=false', r0.arm === 'control' && r0.intervened === false, JSON.stringify({ arm: r0.arm, i: r0.intervened }))
+  check('① L1 行 controlRate 记 pullbackControlRate=1', r0.controlRate === 1, String(r0.controlRate))
   check('① **对照臂的观测窗口被真的计数**（verifiesAfterPullback ≥ 1）', r0.verifiesAfterPullback >= 1, String(r0.verifiesAfterPullback))
   check('① 行是 v2 口径（schemaVersion=2 + triggersInSession）', r0.schemaVersion === 2 && r0.triggersInSession === 1, JSON.stringify({ v: r0.schemaVersion, t: r0.triggersInSession }))
   check('① 行带该触发点的位置与原因', r0.triggerIndex === 1 && r0.triggerTurn === 1 && r0.triggerStep === 2 && r0.reason === 'scope',
@@ -134,6 +135,9 @@ await boot({ pullbackEnabled: true, pullbackControlRate: 1, pullbackOutcomePath:
     ctrl.verifiesAfterPullback === intr.verifiesAfterPullback && ctrl.scopeViolationsAfter === intr.scopeViolationsAfter,
     JSON.stringify({ control: [ctrl.verifiesAfterPullback, ctrl.scopeViolationsAfter], intervened: [intr.verifiesAfterPullback, intr.scopeViolationsAfter] }))
   check('② 反向对照：干预臂那条确实是"说过话"的', intr.intervened === true && ctrl.intervened === false)
+  check('② L1 两臂的 controlRate 与各自 boot 的 pullbackControlRate 一致（1 / 0）',
+    ctrl.controlRate === 1 && intr.controlRate === 0,
+    JSON.stringify({ control: ctrl.controlRate, intervened: intr.controlRate }))
 }
 
 // ── ③ 同会话两臂 ⇒ 两行，各归各臂（旧实现只写一行并标成 intervened）─────────

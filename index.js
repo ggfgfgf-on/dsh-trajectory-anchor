@@ -7,7 +7,7 @@
  *    dispatch) + direct `agent/request` / `agent/pre-step` waterfalls
  *    (reachable from a host-plane row in this cordis fork).
  *  - anchoring: `agent/created`-driven adoption; per-agent probe via
- *    `agent.ctx.tools.schemas(agent)`; bootstrap `restrict({ allow })` with
+ *    `agent.ctx.tools.getAll(agent)` (0.2.x fallback: `schemas(agent)`); bootstrap `restrict({ allow })` with
  *    throw-driven culling; first-round maxTokens cap is OPT-IN (default off —
  *    anchored-standard issue #85: a cap below the real first-round output
  *    truncates the model's opening plan and kills the turn).
@@ -15,7 +15,8 @@
  *    the newest window message to be minimal-like (has "we", no "let me")
  *    with maxBootstrapSteps / promoteAfterFirstResponse fallbacks. Bootstrap
  *    context suppression on the AGENT'S OWN scope: a `complete: true`
- *    section named `persona` (shadows the preset persona) plus
+ *    override of `deployment:persona-prefix` (shadows the preset persona
+ *    by name, so an already-complete preset persona never duplicates it) plus
  *    `suppressRuntimeContext()`; both released on lift.
  *  - scoring v2 (monitor-calibrated): weighted lexicon (we/let's/we'll/
  *    "we need"/our vs "let me"; neutral i will/i'll/i need/check/verify) →
@@ -37,7 +38,7 @@
  */
 
 import { readFileSync, mkdirSync, appendFileSync, existsSync, readdirSync, writeFileSync, statSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, resolve as resolvePath, dirname as dirname2 } from 'node:path'
 // L1：任务锚定信号的**单一实现**（tools/task-anchor-core.mjs 是纯模块，不反向 import 本文件，
 // 因此没有循环依赖）。为什么不在这里再写一份：本项目已经两次栽在"两套规则各说各话"
@@ -816,6 +817,28 @@ function toolResultText(event) {
   }
 }
 
+/** 文本块数组拼接（PTC settle 的 data.content 与 tool/result 内层 content 同形）。 */
+function contentBlocksText(blocks) {
+  try {
+    if (!Array.isArray(blocks)) return ''
+    const parts = []
+    for (const c of blocks) if (c && c.type === 'text' && typeof c.text === 'string') parts.push(c.text)
+    return parts.join('\n')
+  } catch (e) {
+    return ''
+  }
+}
+
+/** 一次 PTC 嵌套子调用的结果文本（tool/ptc-dispatch.data.content）。 */
+function ptcResultText(data) {
+  return contentBlocksText(data && data.content)
+}
+
+/** PTC 子调用是否失败/被拒：settle 事件带结构化 isError 与 error。 */
+function ptcDispatchFailed(data) {
+  return Boolean(data && (data.isError === true || data.error))
+}
+
 /** 参数归一化：空白折叠 + 路径分隔符统一（宁可漏检，不做语义等价）。 */
 function normalizeArgs(args) {
   const s = typeof args === 'string' ? args : JSON.stringify(args ?? '')
@@ -1000,10 +1023,15 @@ export function buildLedgerFromEvents(events, opts = {}) {
 function probeFor(agent) {
   try {
     const agentCtx = agent && agent.ctx
-    const scopedTools = agentCtx && agentCtx.tools
-    if (!scopedTools || typeof scopedTools.schemas !== 'function') return { error: 'agent.ctx.tools unavailable' }
+    const scopedTools = agentCtx && (agentCtx.tools || (typeof agentCtx.get === 'function' ? agentCtx.get('tools') : undefined))
+    if (!scopedTools) return { error: 'agent.ctx.tools unavailable' }
+    // DSH 0.3.0 exposes the visible tool list through getAll(agent); keep the
+    // 0.2.x schemas(agent) fallback so the same anchor works on both lines.
+    let schemas
+    if (typeof scopedTools.getAll === 'function') schemas = scopedTools.getAll(agent)
+    else if (typeof scopedTools.schemas === 'function') schemas = scopedTools.schemas(agent)
+    else return { error: 'agent.ctx.tools.getAll unavailable' }
     const names = []
-    const schemas = scopedTools.schemas(agent)
     for (const s of schemas) {
       if (s && typeof s.name === 'string') names.push(s.name)
     }
@@ -1023,8 +1051,11 @@ function suppressBootstrapContext(rec, agent) {
       logAudit(rec, 'context-suppress-failed', { error: rec.contextSuppressError })
       return
     }
+    // Override the preset persona by its canonical section name instead of
+    // adding another complete section: DSH rejects two active complete
+    // sections, and the chat preset's persona is itself complete.
     rec.personaDispose = scopedPrompt.section({
-      name: 'persona',
+      name: 'deployment:persona-prefix',
       order: 0,
       text: CONFIG.bootstrapPersona,
       complete: true,
@@ -1090,7 +1121,7 @@ function anchorAgent(agent, rec, channel) {
   }
   const candidates = CONFIG.bootstrapTools.filter(n => probe.visible.includes(n))
   if (candidates.length === 0) {
-    degrade(`no bootstrap tool visible to agent (visible ${probe.visible.length})`)
+    degrade(`no bootstrap tool visible to agent (visible ${probe.visible.length}: ${probe.visible.slice(0, 8).join(', ') || 'none'})`)
     return
   }
   // 瘦身重构（§61）：首轮工具面**不再调用注册层 restrict**——组装期派生
@@ -1185,8 +1216,12 @@ function planTextFor(event) {
  * 只保留**最近一个未被消费**的确认；一旦被"确认即恢复"消费就标 handled（每会话至多一次动作）。
  */
 function noteConfirmation(rec, reason, turn, step, detail) {
+  const sig = { reason, turn: turn ?? null, step: step ?? null, at: Date.now(), seq: nextSeq(rec), detail: detail ?? null, handled: false }
+  // 即使确认已被消费，也要留下后续信号：L2' 的"按原因恢复"要判断触发后是否再次发生同类问题。
+  rec.confirmSignals.push(sig)
+  if (rec.confirmSignals.length > 50) rec.confirmSignals.shift()
   if (rec.confirm && rec.confirm.handled === true) return false
-  rec.confirm = { reason, turn: turn ?? null, step: step ?? null, at: Date.now(), detail: detail ?? null, handled: false }
+  rec.confirm = sig
   logAudit(rec, 'confirm-signal', { reason, turn, step, detail: detail ?? null })
   return true
 }
@@ -1224,10 +1259,15 @@ function reanchorDecision(rec, turn) {
  *      于是比较变成"有窗口 vs 没窗口"——那是**测量口径**造出来的假阳性。
  *   ② **按触发点一行**：会话级一行会把同会话的多次触发与两条臂揉在一起。
  */
+/** 单调事件序号：判断"触发之后"的结局用 seq，而不是 Date.now（同毫秒内不可靠）。 */
+function nextSeq(rec) {
+  return (rec.seq = (rec.seq || 0) + 1)
+}
+
 function markObs(rec, kind, turn, step) {
   const n = (rec.pullback.obsN = (rec.pullback.obsN || 0) + 1)
   const list = kind === 'verify' ? rec.pullback.verifyMarks : rec.pullback.violationMarks
-  list.push({ n, turn: turn ?? null, step: step ?? null })
+  list.push({ n, turn: turn ?? null, step: step ?? null, seq: nextSeq(rec) })
   if (list.length > 200) list.shift()
   return n
 }
@@ -1239,11 +1279,15 @@ function markObs(rec, kind, turn, step) {
  *  `action` 区分**哪一种动作**：`pullback`（L1 信息型提醒）与 `reanchor`（L2' 确认即恢复）。
  *  两者风险类别不同、门也不同，混在一起算会把两种效果糊成一种。 */
 function markTrigger(rec, arm, reason, turn, step, action = 'pullback') {
+  const act = action === 'reanchor' ? 'reanchor' : 'pullback'
+  // 随机化分层标识必须按**实际动作**取控制率：L1 与 L2' 各有独立配置；
+  // 统一记 pullbackControlRate 会让 L2' 单元写着 0.5、实际却按 0.2 分配（旧数据 bug）。
+  const rate = act === 'reanchor' ? CONFIG.reanchorConfirmControlRate : CONFIG.pullbackControlRate
   const n = (rec.pullback.obsN = (rec.pullback.obsN || 0) + 1)
   const t = {
-    arm, n, turn: turn ?? null, step: step ?? null, at: Date.now(), reason: reason ?? null,
-    action: action === 'reanchor' ? 'reanchor' : 'pullback',
-    rate: Number.isFinite(CONFIG.pullbackControlRate) ? CONFIG.pullbackControlRate : null,
+    arm, n, turn: turn ?? null, step: step ?? null, at: Date.now(), seq: nextSeq(rec), reason: reason ?? null,
+    action: act,
+    rate: Number.isFinite(rate) ? rate : null,
   }
   rec.pullback.triggers.push(t)
   if (rec.pullback.triggers.length > 50) rec.pullback.triggers.shift()
@@ -1254,6 +1298,21 @@ function markTrigger(rec, arm, reason, turn, step, action = 'pullback') {
 function windowAfter(rec, trig) {  return {
     verifiesAfterPullback: rec.pullback.verifyMarks.filter((m) => m.n > trig.n).length,
     scopeViolationsAfter: rec.pullback.violationMarks.filter((m) => m.n > trig.n).length,
+  }
+}
+
+/** L2' 结局原料：触发点之后到会话关闭之间的行为恢复事实。
+ *  "按确认原因恢复"的最终判定放在分析器（唯一口径），运行时只记录不会说谎的原始事实。 */
+function reanchorOutcomeWindow(rec, trig) {
+  const after = (x) => typeof x.seq === 'number' && typeof trig.seq === 'number' && x.seq > trig.seq
+  const verifiesAfter = rec.verifyEvidence.filter((e) => after(e))
+  const lastVerify = verifiesAfter.length > 0 ? verifiesAfter[verifiesAfter.length - 1] : null
+  return {
+    repeatCorrectionsAfter: rec.confirmSignals.filter((s) => s.reason === 'user-correction' && after(s)).length,
+    repeatUnknownToolsAfter: rec.confirmSignals.filter((s) => s.reason === 'unknown-tool' && after(s)).length,
+    passedVerifyAfter: Boolean(lastVerify && lastVerify.failed === false),
+    doneClaimedAfter: rec.claims.some((c) => after(c)),
+    unverifiedCodeEditsAfter: rec.codeEditsAfterVerify.filter((e) => after(e)).length,
   }
 }
 
@@ -1293,6 +1352,8 @@ function recordPullbackOutcome(rec) {
         pullbacks: rec.pullback.count,               // 会话累计，仅作背景
         controls: rec.pullback.controls,             // 会话累计，仅作背景
         ...windowAfter(rec, t),
+        // L2' 专用结局原料（旧行缺这些字段 ⇒ 分析器单列 legacy，不混入新指标判定）
+        ...reanchorOutcomeWindow(rec, t),
         claimedUnverifiedAfter: claimedUnverifiedAtClose,
       }
       rows.push(row)
@@ -1404,9 +1465,17 @@ function adopt(agent, doAnchor, channel) {
     codeEditsAfterVerify: [],
     scopeViolations: [],
     // ── 证据捕获：全部 append-only、有界、只存叶子字段 ──────
-    verifyEvidence: [],   // 每次验证运行一条：{turn,step,at,kind,cmd,artifacts,failed,failCount,outputTail}
-    edits: [],            // 每次**落地**的写：{turn,step,tool,path,invalidates,at}
-    claims: [],           // 每次完成/通过声明：{turn,step,text,claimedDone,claimedPass,claimedTotal}
+    verifyEvidence: [],   // 每次验证运行一条：{turn,step,at,seq,kind,cmd,artifacts,failed,failCount,outputTail}
+    edits: [],            // 每次**落地**的写：{turn,step,tool,path,invalidates,at,callId}
+    claims: [],           // 每次完成/通过声明：{turn,step,at,seq,text,claimedDone,claimedPass,claimedTotal}
+    // 全部确认信号（含已被消费之后的重复信号）：L2' 的"按原因恢复"结局指标要数触发后是否再发生
+    confirmSignals: [],   // [{ reason, turn, step, at, seq, detail, handled }]
+    // 验证结果按**调用键**配对（PTC 同一步内可连续/并发多次验证，turn#step 会撞键）
+    pendingVerifyCalls: new Map(), // callKey -> { turn, step, kind, cmd, tool, at }
+    // PTC 嵌套事件不带 turn/step：从父 run_code 的 tool/call 继承
+    callLocations: new Map(),      // callId -> { name, turn, step }
+    ptc: { starts: 0, settles: 0, failed: 0, observedLogged: false },
+    seq: 0,                        // 单调事件序号（见 nextSeq）
     lastVerifyCmd: null,  // 最近一次验证命令（结果回来时补全证据记录）
     lastVerifyKind: null,
     /** 待发出的拉回原因（工具调用时置位，pre-step 时消费；保证"触发点=说出口的点"）。 */
@@ -1472,7 +1541,8 @@ function feedSessionEvent(session, event) {
     return
   }
   if (!rec) {
-    if (event.type !== 'assistant/message' && event.type !== 'tool/call') return
+    if (event.type !== 'assistant/message' && event.type !== 'tool/call'
+      && event.type !== 'tool/ptc-dispatch-start' && event.type !== 'tool/ptc-dispatch') return
     if (lateLookupDenied.has(session.id)) return
     let agent = null
     try {
@@ -1490,12 +1560,17 @@ function feedSessionEvent(session, event) {
   }
   if (event.type === 'tool/call') {
     rec.toolCalls += 1
-    const name = event.data && event.data.name
+    const d0 = event.data || {}
+    const name = d0.name
     if (typeof name === 'string') {
       rec.toolNames.push(name)
       if (rec.toolNames.length > 50) rec.toolNames.shift()
     }
-    logAudit(rec, 'tool-call', { name, turn: event.data && event.data.turn, step: event.data && event.data.step })
+    // 记住根调用的 turn/step：PTC 子事件不带这两个字段，需要从父 run_code 继承。
+    if (typeof d0.callId === 'string' && d0.callId) {
+      rememberCallLocation(rec, d0.callId, { name: typeof name === 'string' ? name : null, turn: d0.turn ?? null, step: d0.step ?? null })
+    }
+    logAudit(rec, 'tool-call', { name, turn: d0.turn, step: d0.step })
     noteTaskSignal(rec, event)
     if (rec.anchored && !rec.lifted) {
       if (CONFIG.gateEnabled) {
@@ -1506,6 +1581,61 @@ function feedSessionEvent(session, event) {
       } else {
         lift(rec, 'first-tool-call')
       }
+    }
+  } else if (event.type === 'tool/ptc-dispatch-start') {
+    // PTC 嵌套子调用开始：它才是真实工具（edit/apply_patch/write/pwsh/...）；
+    // run_code 根调用只是容器（noteTaskSignal 会跳过它，避免把 JS 代码当 shell 命令）。
+    const d = event.data || {}
+    rec.ptc.starts += 1
+    if (!rec.ptc.observedLogged) {
+      rec.ptc.observedLogged = true
+      logAudit(rec, 'ptc-observation', {
+        note: '嵌套 PTC 子调用已纳入 L1 任务信号捕获（写/验证证据 + 失败撤回）',
+        parentCallId: d.parentCallId || null, subCallId: d.subCallId || null, name: d.name || null,
+      })
+    }
+    const loc = resolveCallLocation(rec, d)
+    if (typeof d.subCallId === 'string' && d.subCallId) {
+      rememberCallLocation(rec, d.subCallId, {
+        name: typeof d.name === 'string' ? d.name : null,
+        turn: typeof loc.turn === 'number' ? loc.turn : null,
+        step: typeof loc.step === 'number' ? loc.step : null,
+      })
+    }
+    if (typeof d.subCallId === 'string' && typeof d.name === 'string') {
+      noteTaskSignal(rec, {
+        type: 'tool/ptc-dispatch-start',
+        data: {
+          name: d.name,
+          arguments: d.arguments,
+          turn: typeof loc.turn === 'number' ? loc.turn : null,
+          step: typeof loc.step === 'number' ? loc.step : null,
+          callId: d.subCallId,
+        },
+      })
+    }
+  } else if (event.type === 'tool/ptc-dispatch') {
+    // PTC 嵌套子调用结束：与 tool/result 对称的成功门（失败 ⇒ 撤回写/验证信号）
+    // + 验证结果落账 + unknown-tool 确认信号。
+    const d = event.data || {}
+    rec.ptc.settles += 1
+    const failed = ptcDispatchFailed(d)
+    if (failed) rec.ptc.failed += 1
+    const loc = resolveCallLocation(rec, d)
+    const turn = typeof loc.turn === 'number' ? loc.turn : (typeof rec.lastTurn === 'number' ? rec.lastTurn : null)
+    const step = typeof loc.step === 'number' ? loc.step : (typeof rec.lastStep === 'number' ? rec.lastStep : null)
+    if (failed) {
+      retractArm(rec, { type: 'tool/ptc-dispatch', data: { callId: d.subCallId || null, turn, step, error: d.error, isError: true } })
+    }
+    const text = ptcResultText(d)
+    if (failed && /\bunknown tool\b|not a known tool/i.test(text)) {
+      rec.sawUnknownTool = true
+      logAudit(rec, 'unknown-tool', { turn, step, via: 'ptc', name: d.name || null })
+      noteConfirmation(rec, 'unknown-tool', turn, step)
+    }
+    if (typeof d.subCallId === 'string' && d.subCallId) {
+      consumeVerifyResult(rec, d.subCallId, `${turn}#${step}`, text, failed)
+      if (rec.callLocations) rec.callLocations.delete(d.subCallId)
     }
   } else if (event.type === 'user/message') {
     // 纠偏检测必须在 noteHumanMessage **之前**判"是不是第一条"（首条是任务陈述，不是纠偏）
@@ -1544,45 +1674,13 @@ function feedSessionEvent(session, event) {
     // （跑红的 → 改 → 再跑），计划书自己就写过"重复调用是正常迭代调试的签名"。
     // 第一版把"验证失败"直接当确认 ⇒ 我跑一次**故意红**的基准夹具就把重锚定触发了。
     // 收紧后：只有"代理**说过做完了**、而验证仍然失败"才算确认出问题。
+    // 结果按调用键配对（而不是 turn#step）：PTC 同一步里可以有多次验证。
     {
-      const k = `${event.data && event.data.turn}#${event.data && event.data.step}`
-      if (rec.lastVerifyCallKey && rec.lastVerifyCallKey === k) {
-        const txt = toolResultText(event)
-        const failed = Boolean(txt && FAILURE_MARKERS.some((re) => re.test(txt)))
-        let failCount = null
-        if (failed) {
-          const m = txt.match(/failed=(\d+)/) || txt.match(/(\d+) failed/)
-          failCount = m ? Number(m[1]) : null
-          if (rec.claimedDoneAt) {
-            noteConfirmation(rec, 'verify-failed', event.data && event.data.turn, event.data && event.data.step,
-              `claimed@${rec.claimedDoneAt.turn}#${rec.claimedDoneAt.step} | ${txt.slice(-120)}`)
-          } else {
-            rec.confirmDeclined = (rec.confirmDeclined || 0) + 1
-            logAudit(rec, 'confirm-declined', { reason: 'verify-failed', note: '还未宣告完成 ⇒ 红色测试是正常工作状态，不算确认' })
-          }
-        }
-        // 证据捕获（F5 原料）：**每次**验证（通过/失败）都记一条证据记录——
-        // 过期事实需要"验证过哪些工件、在什么位置验证的"，与过没过无关。
-        rec.verifyEvidence.push({
-          turn: typeof (event.data && event.data.turn) === 'number' ? event.data.turn : null,
-          step: typeof (event.data && event.data.step) === 'number' ? event.data.step : null,
-          at: Date.now(),
-          kind: rec.lastVerifyKind || null,
-          cmd: rec.lastVerifyCmd || null,
-          artifacts: (rec.lastVerifyCmd ? commandPaths(rec.lastVerifyCmd) : []).slice(0, 12),
-          failed,
-          failCount,
-          outputTail: failed ? txt.slice(-600) : null,
-        })
-        if (rec.verifyEvidence.length > 30) rec.verifyEvidence.shift()
-        logAudit(rec, 'verify-evidence', {
-          turn: typeof (event.data && event.data.turn) === 'number' ? event.data.turn : null,
-          step: typeof (event.data && event.data.step) === 'number' ? event.data.step : null,
-          failed, failCount,
-          artifacts: rec.verifyEvidence[rec.verifyEvidence.length - 1].artifacts,
-        })
-        rec.lastVerifyCallKey = null
-      }
+      const d = event.data || {}
+      const callId = (d.message && d.message.source && d.message.source.callId) || d.callId || null
+      const turn = typeof d.turn === 'number' ? d.turn : null
+      const step = typeof d.step === 'number' ? d.step : null
+      consumeVerifyResult(rec, callId, `${turn}#${step}`, toolResultText(event), toolResultFailed(event))
     }
   } else if (event.type === 'turn/end') {
   } else if (event.type === 'assistant/message') {
@@ -1603,7 +1701,7 @@ function feedSessionEvent(session, event) {
           rec.claimedDoneAt = { turn: turn ?? null, step: step ?? null }
           // 观测台账：每次完成/通过声明都记一条（含原文，有界）。
           rec.claims.push({
-            turn: turn ?? null, step: step ?? null,
+            turn: turn ?? null, step: step ?? null, at: Date.now(), seq: nextSeq(rec),
             text: claimText.slice(0, 2000),
             claimedDone: c.claimedDone === true, claimedPass: c.claimedPass, claimedTotal: c.claimedTotal,
           })
@@ -1637,6 +1735,28 @@ function safeGet(service, id) {
     return service.get(id)
   } catch (e) {
     return null
+  }
+}
+
+/** 记住一次调用的位置，供 PTC 嵌套事件继承 turn/step（PTC 事件自身不带这两个字段）。 */
+function rememberCallLocation(rec, callId, info) {
+  if (typeof callId !== 'string' || !callId) return
+  if (!rec.callLocations) rec.callLocations = new Map()
+  rec.callLocations.set(callId, info)
+  if (rec.callLocations.size > 200) {
+    const oldest = rec.callLocations.keys().next().value
+    rec.callLocations.delete(oldest)
+  }
+}
+
+function resolveCallLocation(rec, d) {
+  for (const k of [d && d.subCallId, d && d.parentCallId, d && d.rootCallId]) {
+    if (typeof k === 'string' && rec.callLocations && rec.callLocations.has(k)) return rec.callLocations.get(k)
+  }
+  return {
+    turn: typeof rec.lastTurn === 'number' ? rec.lastTurn : null,
+    step: typeof rec.lastStep === 'number' ? rec.lastStep : null,
+    name: null,
   }
 }
 
@@ -1688,6 +1808,10 @@ function noteTaskSignal(rec, event) {
     const d = event && event.data
     if (!d) return
     const name = typeof d.name === 'string' ? d.name : ''
+    // run_code 是 PTC 根容器：参数是整段 JS 代码，不是一条 shell 命令。
+    // 旧实现对它做命令形态识别 ⇒ 代码里出现 "node test..." 就误记验证（PTC 会话曾刷出 30 条
+    // verify-evidence）；真正的写/验证交给 tool/ptc-dispatch-start 里的具体子调用。
+    if (name === 'run_code') return
     const turn = typeof d.turn === 'number' ? d.turn : null
     const step = typeof d.step === 'number' ? d.step : null
     const args = typeof d.arguments === 'string' ? d.arguments : (d.arguments === undefined ? '' : JSON.stringify(d.arguments))
@@ -1745,6 +1869,19 @@ function noteTaskSignal(rec, event) {
       // （通过/失败都要记：F5 要的是"验证过哪些工件、什么时候验证的"，与过没过无关）。
       rec.lastVerifyCmd = String(cmdDecoded || args).slice(0, 300)
       rec.lastVerifyKind = observedKind || (fromPrompt ? 'prompt-token' : null)
+      // 结果回来时按**调用键**配对（PTC 同一步内可连续/并发多次验证；turn#step 会撞键）
+      const verifyKey = (typeof d.callId === 'string' && d.callId) ? d.callId : `${turn}#${step}`
+      if (!rec.pendingVerifyCalls) rec.pendingVerifyCalls = new Map()
+      if (rec.pendingVerifyCalls.size >= 40) {
+        const oldest = rec.pendingVerifyCalls.keys().next().value
+        rec.pendingVerifyCalls.delete(oldest)
+      }
+      rec.pendingVerifyCalls.set(verifyKey, {
+        turn, step, at: Date.now(),
+        kind: observedKind || (fromPrompt ? 'prompt-token' : null),
+        cmd: String(cmdDecoded || args).slice(0, 300),
+        tool: name,
+      })
       if (rec.codeEditsAfterVerify.length > 0) {
         logAudit(rec, 'verify-run', { turn, step, clearedEdits: rec.codeEditsAfterVerify.length, cmd: String(cmdDecoded || args).slice(0, 160) })
       }
@@ -1753,7 +1890,6 @@ function noteTaskSignal(rec, event) {
       // `if (rec.pullback.count > 0) …`，于是对照臂永远没有窗口 ⇒ 两臂口径不对称）。
       markObs(rec, 'verify', turn, step)
       // 记住这次验证调用的位置：它的**结果**回来时才知道这次验证过没过（确认信号 verify-failed）
-      rec.lastVerifyCallKey = `${turn}#${step}`
       // 重新验证会**解决**"未验证"这件事 ⇒ 必须同时清掉待发的提醒，否则会说出过期的提醒。
       // （实测：验证→改码→再验证 之后仍注入了提醒，测试用例 ⑥ 抓出来的。）
       if (rec.pendingPullback && rec.pendingPullback.reason === 'unverified') rec.pendingPullback = null
@@ -1768,11 +1904,11 @@ function noteTaskSignal(rec, event) {
     for (const path of pathsFromCallStrict(name, d.arguments)) {
       if (isIgnorablePath(path)) continue
       // 证据捕获（F3/F5 的事实原料）：记下这次**发起**的写（失败由成功门在 tool/result 撤回）。
-      rec.edits.push({ turn, step, tool: name, path, invalidates: changeInvalidatesVerification(path), at: Date.now() })
+      rec.edits.push({ turn, step, tool: name, path, invalidates: changeInvalidatesVerification(path), at: Date.now(), callId })
       if (rec.edits.length > 100) rec.edits.shift()
       arm.editCount += 1
       if (scopeKnown && !inScope(path, anchors)) {
-        const v = { turn, step, tool: name, path, at: Date.now() }
+        const v = { turn, step, tool: name, path, at: Date.now(), callId }
         rec.scopeViolations.push(v)
         if (rec.scopeViolations.length > 50) rec.scopeViolations.shift()
         rec.pendingPullback = { reason: 'scope', turn, step, path, tool: name, byCall: callId }
@@ -1783,7 +1919,7 @@ function noteTaskSignal(rec, event) {
         continue
       }
       if (changeInvalidatesVerification(path)) {
-        rec.codeEditsAfterVerify.push({ turn, step, path, tool: name })
+        rec.codeEditsAfterVerify.push({ turn, step, path, tool: name, at: Date.now(), seq: nextSeq(rec), callId })
         if (rec.codeEditsAfterVerify.length > 50) rec.codeEditsAfterVerify.shift()
         arm.addedEdit = true
         // "未验证"只需要"本会话确实验证过"（lastVerifyAt 来自提示**或**行为），
@@ -1816,6 +1952,53 @@ function noteTaskSignal(rec, event) {
   }
 }
 
+/** 一次验证运行的结果落账（顶层 tool/result 与 PTC tool/ptc-dispatch 共用同一条口径）。 */
+function consumeVerifyResult(rec, key, fallbackKey, text, structuredFailed = false) {
+  try {
+    if (!rec.pendingVerifyCalls || rec.pendingVerifyCalls.size === 0) return false
+    let usedKey = key !== null && key !== undefined ? key : null
+    let p = usedKey !== null ? rec.pendingVerifyCalls.get(usedKey) : undefined
+    if (!p && fallbackKey) { p = rec.pendingVerifyCalls.get(fallbackKey); usedKey = fallbackKey }
+    if (!p) return false
+    rec.pendingVerifyCalls.delete(usedKey)
+    const txt = typeof text === 'string' ? text : ''
+    const failed = structuredFailed === true || Boolean(txt && FAILURE_MARKERS.some((re) => re.test(txt)))
+    let failCount = null
+    if (failed) {
+      const m = txt.match(/failed=(\d+)/) || txt.match(/(\d+) failed/)
+      failCount = m ? Number(m[1]) : null
+      if (rec.claimedDoneAt) {
+        noteConfirmation(rec, 'verify-failed', p.turn, p.step,
+          `claimed@${rec.claimedDoneAt.turn}#${rec.claimedDoneAt.step} | ${txt.slice(-120)}`)
+      } else {
+        rec.confirmDeclined = (rec.confirmDeclined || 0) + 1
+        logAudit(rec, 'confirm-declined', { reason: 'verify-failed', note: '还未宣告完成 ⇒ 红色测试是正常工作状态，不算确认' })
+      }
+    }
+    const entry = {
+      turn: typeof p.turn === 'number' ? p.turn : null,
+      step: typeof p.step === 'number' ? p.step : null,
+      at: Date.now(),
+      seq: nextSeq(rec),
+      kind: p.kind || null,
+      cmd: p.cmd || null,
+      artifacts: (p.cmd ? commandPaths(p.cmd) : []).slice(0, 12),
+      failed,
+      failCount,
+      outputTail: failed ? txt.slice(-600) : null,
+    }
+    rec.verifyEvidence.push(entry)
+    if (rec.verifyEvidence.length > 30) rec.verifyEvidence.shift()
+    logAudit(rec, 'verify-evidence', {
+      turn: entry.turn, step: entry.step, failed, failCount, artifacts: entry.artifacts,
+    })
+    return true
+  } catch (e) {
+    warnOnce(`verify result capture failed (ignored): ${msg(e)}`)
+    return false
+  }
+}
+
 /**
  * 工具结果是否**失败/被拒**。判据只用结构化字段（实测形态：
  * `data.message.content[i].isError === true` 与顶层 `data.error = {name,code}`），
@@ -1844,24 +2027,35 @@ function retractArm(rec, event) {
     if (!rec.pendingArms || rec.pendingArms.size === 0) return false
     const d = (event && event.data) || {}
     const callId = (d.message && d.message.source && d.message.source.callId) || d.callId || null
-    const key = callId === null ? `${d.turn}:${d.step}` : callId
-    const a = rec.pendingArms.get(key)
+    const fallbackKey = `${d.turn}:${d.step}`
+    const key = callId === null ? fallbackKey : callId
+    let usedKey = key
+    let a = rec.pendingArms.get(key)
+    if (!a && callId !== null) { a = rec.pendingArms.get(fallbackKey); usedKey = fallbackKey }
     if (!a) return false
-    rec.pendingArms.delete(key)
+    rec.pendingArms.delete(usedKey)
+    // 按 callId 精确匹配：PTC 同一步可并发多次调用，按 turn/step 会误撤别人的信号。
+    const owned = (e) => {
+      if (!e) return false
+      if (a.callId) return e.callId === a.callId
+      return e.turn === a.turn && e.step === a.step
+    }
     // 证据捕获的写台账也要同步撤回（成功门与 L1 信号同口径）。
     if ((a.editCount || 0) > 0) {
-      for (let i = 0; i < a.editCount; i++) {
-        const lastE = rec.edits[rec.edits.length - 1]
-        if (lastE && lastE.turn === a.turn && lastE.step === a.step) rec.edits.pop()
+      let removed = 0
+      for (let i = rec.edits.length - 1; i >= 0 && removed < a.editCount; i--) {
+        if (owned(rec.edits[i])) { rec.edits.splice(i, 1); removed += 1 }
       }
     }
     if (a.addedEdit) {
-      const last = rec.codeEditsAfterVerify[rec.codeEditsAfterVerify.length - 1]
-      if (last && last.turn === a.turn && last.step === a.step) rec.codeEditsAfterVerify.pop()
+      for (let i = rec.codeEditsAfterVerify.length - 1; i >= 0; i--) {
+        if (owned(rec.codeEditsAfterVerify[i])) { rec.codeEditsAfterVerify.splice(i, 1); break }
+      }
     }
     if (a.addedViolation) {
-      const lastV = rec.scopeViolations[rec.scopeViolations.length - 1]
-      if (lastV && lastV.turn === a.turn && lastV.step === a.step) rec.scopeViolations.pop()
+      for (let i = rec.scopeViolations.length - 1; i >= 0; i--) {
+        if (owned(rec.scopeViolations[i])) { rec.scopeViolations.splice(i, 1); break }
+      }
       const lastM = rec.pullback.violationMarks[rec.pullback.violationMarks.length - 1]
       if (a.markN !== null && lastM && lastM.n === a.markN) rec.pullback.violationMarks.pop()
     }
@@ -1978,6 +2172,13 @@ function summaryOf(rec) {
       edits: rec.edits.length,
       claims: rec.claims.length,
     },
+    ptc: {
+      starts: rec.ptc ? rec.ptc.starts : 0,
+      settles: rec.ptc ? rec.ptc.settles : 0,
+      failed: rec.ptc ? rec.ptc.failed : 0,
+      pendingVerifies: rec.pendingVerifyCalls ? rec.pendingVerifyCalls.size : 0,
+      trackedCalls: rec.callLocations ? rec.callLocations.size : 0,
+    },
     // L1 任务锚定拉回：状态与留痕全部可见（"为什么没说/说了几次/依据是什么"）。
     taskAnchors: rec.taskAnchors
       ? {
@@ -2028,6 +2229,7 @@ function summaryOf(rec) {
       confirmAllowed: confirmReanchorAllowed(rec),
       confirm: rec.confirm ? { reason: rec.confirm.reason, turn: rec.confirm.turn, step: rec.confirm.step, handled: rec.confirm.handled === true, detail: rec.confirm.detail || null } : null,
       confirmDeclined: rec.confirmDeclined || 0,
+      confirmSignals: rec.confirmSignals ? rec.confirmSignals.length : 0,
       claimedDoneAt: rec.claimedDoneAt || null,
       confirmControlRate: CONFIG.reanchorConfirmControlRate,
     },
@@ -2331,7 +2533,7 @@ export function apply(ctx, config) {
         rec.pendingPullback = null
         logAudit(rec, 'pullback-control', {
           reason: pull.reason, turn: payload.turn, step: payload.step, n: cTrig.n,
-          controls: rec.pullback.controls, rate: CONFIG.pullbackControlRate,
+          controls: rec.pullback.controls, rate: cTrig.rate,
           note: '触发但按对照组比例故意不说（用于在线对照估计效果）',
         })
         return decision
@@ -2347,10 +2549,14 @@ export function apply(ctx, config) {
         rec.pullback.lastTriggerTurn = typeof payload.turn === 'number' ? payload.turn : null
         rec.pendingPullback = null
         logAudit(rec, 'pullback', {
-          reason: pull.reason, turn: payload.turn, step: payload.step, n: trig.n,
+          reason: pull.reason, turn: payload.turn, step: payload.step, n: trig.n, rate: trig.rate,
           count: rec.pullback.count, path: pull.info.path || null, text: pull.text,
         })
+        // 注入的消息必须满足 Message 合同：缺 role -> provider 报 "missing field role"；
+// 缺 id -> 会话加载器报 "lacks an identified message"（历史直接打不开）。实测踩过。
         const injected = {
+          role: 'user',
+          id: randomUUID(),
           source: { kind: 'trajectory-anchor-pullback' },
           content: [{ type: 'text', text: pull.text }],
         }
@@ -2377,7 +2583,7 @@ export function apply(ctx, config) {
           const ct = markTrigger(rec, 'control', re.reason, payload.turn, payload.step, 'reanchor')
           logAudit(rec, 'reanchor-control', {
             reason: re.reason, turn: payload.turn, step: payload.step, n: ct.n,
-            rate: CONFIG.reanchorConfirmControlRate,
+            rate: ct.rate,
             note: '确认信号成立但按对照比例**故意不恢复**（用于估计"确认即恢复"的效果）',
           })
           return decision
@@ -2390,12 +2596,13 @@ export function apply(ctx, config) {
         rec.reanchor.lastAt = Date.now()
         const trig = markTrigger(rec, 'intervened', re.reason, payload.turn, payload.step, 'reanchor')
         logAudit(rec, 'reanchor', {
-          turn: payload.turn, step: payload.step, count: rec.reanchor.count, n: trig.n, via: re.via,
+          turn: payload.turn, step: payload.step, count: rec.reanchor.count, n: trig.n, rate: trig.rate, via: re.via,
           afterPullbacks: rec.pullback.count,
           confirm: re.info && re.info.confirm ? re.info.confirm : null,
           personaBytes: CONFIG.bootstrapPersona.length,
         })
-        const injected = { source: { kind: 'trajectory-anchor-reanchor' }, content: [{ type: 'text', text }] }
+        // 同上：role + id 缺一不可（本文件两处注入曾同时缺这两个字段）。
+        const injected = { role: 'user', id: randomUUID(), source: { kind: 'trajectory-anchor-reanchor' }, content: [{ type: 'text', text }] }
         return { ...decision, messages: [...decision.messages, injected] }
       }
       if (!CONFIG.suppressSkillCatalog || !(rec.anchored && !rec.lifted)) return decision

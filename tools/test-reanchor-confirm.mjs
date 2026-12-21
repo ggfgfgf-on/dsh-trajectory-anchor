@@ -227,7 +227,7 @@ await boot({ reanchorOnConfirm: false })
 }
 
 // ── ⑦ 随机化对照：故意不恢复时仍记账 ───────────────────────────────────────
-await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 1 })
+await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 1, pullbackControlRate: 0.5 })
 {
   const { agent, session } = base('rc-control')
   sessionEvent(session, userText('不对，重做'))
@@ -240,9 +240,12 @@ await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 1 })
   check('⑦ 落盘一行 action=reanchor / arm=control（效果照样可估）',
     rows.length === 1 && rows[0].action === 'reanchor' && rows[0].arm === 'control',
     JSON.stringify(rows.map((r) => ({ a: r.action, arm: r.arm, why: r.reason }))))
+  check('⑦ 对照臂 controlRate 记的是 reanchor 自己的控制率 1（不是 pullbackControlRate=0.5）',
+    rows.length === 1 && rows[0].controlRate === 1,
+    JSON.stringify(rows.map((r) => ({ cr: r.controlRate, a: r.action }))))
 }
 {
-  await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 0 })
+  await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 0, pullbackControlRate: 0.5 })
   const { agent, session } = base('rc-intervened')
   sessionEvent(session, userText('不对，重做'))
   await preStep(agent, 3, 1)
@@ -251,6 +254,9 @@ await boot({ reanchorOnConfirm: true, reanchorConfirmControlRate: 1 })
   check('⑦ 干预臂落盘 action=reanchor / arm=intervened，且 reason 带确认原因',
     rows.length === 1 && rows[0].action === 'reanchor' && rows[0].arm === 'intervened' && /confirm-user-correction/.test(String(rows[0].reason)),
     JSON.stringify(rows.map((r) => ({ a: r.action, arm: r.arm, why: r.reason }))))
+  check('⑦ 干预臂 controlRate 同样记 reanchor 控制率 0（不是 pullbackControlRate=0.5）',
+    rows.length === 1 && rows[0].controlRate === 0,
+    JSON.stringify(rows.map((r) => ({ cr: r.controlRate, a: r.action }))))
 }
 {
   // ⑦c 反向对照：**只开确认路径、L1 关着**时也必须记账（可测性跟着执行器走，而不是跟着 L1 开关）

@@ -45,6 +45,19 @@ const row = (sid, arm, good, rate, turn = 1) => ({
   sessionLevelFields: ['claimedUnverifiedAfter'],
 })
 
+/** 一条带 L2' 新结局字段的 reanchor 观测单元（默认是 user-correction 恢复良好）。 */
+const reRow = (sid, arm, opts = {}) => ({
+  ...row(sid, arm, true, opts.rate ?? 0.5, opts.turn ?? 1),
+  action: 'reanchor',
+  reason: `confirm-${opts.reason || 'user-correction'}`,
+  verifiesAfterPullback: opts.verifies ?? 1,
+  doneClaimedAfter: opts.doneClaimed ?? false,
+  repeatCorrectionsAfter: opts.repeatCorrections ?? 0,
+  repeatUnknownToolsAfter: opts.repeatUnknownTools ?? 0,
+  passedVerifyAfter: opts.passedVerify ?? true,
+  unverifiedCodeEditsAfter: opts.unverifiedEdits ?? 0,
+})
+
 function run(rows, extra = []) {
   seq += 1
   const src = join(dir, `rows-${seq}.jsonl`)
@@ -175,6 +188,85 @@ function run(rows, extra = []) {
   check('⑤ 反向对照：排除 v1 之后判定仍成立', artifact.verdict === 'PASS-online', `${artifact.verdict}（${artifact.verdictReason}）`)
 }
 
+
+// ── ⑥ L2'：按确认原因定义恢复 + 独立门禁 + 旧行单列 ──────────────────────────
+{
+  // 6 个会话：每会话 2 条干预恢复成功 + 1 条对照恢复失败 ⇒ L2' 独立 PASS
+  const rows = []
+  for (let s = 1; s <= 6; s++) {
+    rows.push(reRow(`r${s}`, 'intervened', { turn: 1 }), reRow(`r${s}`, 'intervened', { turn: 2 }))
+    rows.push(reRow(`r${s}`, 'control', { turn: 3, repeatCorrections: 1 }))
+  }
+  const { artifact } = run(rows)
+  check("⑥ L2' 独立判定：两臂显著、留一稳健 ⇒ PASS-online",
+    artifact.reanchor.verdict === 'PASS-online', `${artifact.reanchor.verdict}（${artifact.reanchor.verdictReason}）`)
+  check("⑥ L2' 与 L1 分开：同一批 reanchor 行不污染 L1 判定", artifact.pullbacksObserved === 0 && artifact.verdict === 'INSUFFICIENT',
+    `${artifact.verdict} / L2=${artifact.reanchor.verdict}`)
+}
+{
+  // 失败模式逐条验证：7 条干预只有 2 条满足全部条件；其余分别因 重复纠偏 / 重复 unknown-tool /
+  // 验证未通过 / 未验证改动 / 无验证且无完成宣告 落选。
+  const rows = []
+  const configs = [
+    {}, // good
+    {}, // good
+    { repeatCorrections: 1 },
+    { reason: 'unknown-tool', repeatUnknownTools: 1 },
+    { reason: 'verify-failed', passedVerify: false },
+    { unverifiedEdits: 1 },
+    { reason: 'unknown-tool', verifies: 0, doneClaimed: false },
+  ]
+  for (let i = 0; i < configs.length; i++) {
+    const sid = `m${i + 1}`
+    rows.push(reRow(sid, 'intervened', configs[i]))
+    rows.push(reRow(sid, 'control', { repeatCorrections: 1 }))
+  }
+  const { artifact } = run(rows)
+  const cmp = artifact.reanchor.comparison
+  check("⑥ L2' 按确认原因恢复：7 条干预只有 2 条 good（5 种失败条件各自生效）",
+    cmp && cmp.intervened.n === 7 && Math.abs(cmp.intervened.goodRate - 2 / 7) < 1e-9,
+    JSON.stringify(cmp && cmp.intervened))
+  check("⑥ L2' 按原因分组被报出", artifact.reanchor.effectiveness.byReason['user-correction']
+    && artifact.reanchor.effectiveness.byReason['unknown-tool'] && artifact.reanchor.effectiveness.byReason['verify-failed'],
+    Object.keys(artifact.reanchor.effectiveness.byReason).join(','))
+}
+{
+  // 旧行（缺 L2' 结局字段）单列保留、不进入判定
+  const rows = []
+  for (let s = 1; s <= 6; s++) {
+    rows.push(reRow(`n${s}`, 'intervened', { turn: 1 }), reRow(`n${s}`, 'intervened', { turn: 2 }))
+    rows.push(reRow(`n${s}`, 'control', { turn: 3, repeatCorrections: 1 }))
+  }
+  for (let i = 0; i < 3; i++) {
+    rows.push({
+      schemaVersion: 2, at: 1, sessionId: `legacy${i}`, arm: 'control', intervened: false,
+      action: 'reanchor', reason: 'confirm-user-correction', controlRate: 0.5,
+      triggerIndex: 1, triggersInSession: 1, pullbacks: 0, controls: 1,
+      verifiesAfterPullback: 1, scopeViolationsAfter: 0, claimedUnverifiedAfter: false,
+    })
+  }
+  const { artifact, stdout } = run(rows)
+  check('⑥ 旧 reanchor 行单列 legacy、不丢弃也不混入判定',
+    artifact.reanchor.rows === 21 && artifact.reanchor.scorableRows === 18 && artifact.reanchor.legacyRows === 3,
+    JSON.stringify({ r: artifact.reanchor.rows, s: artifact.reanchor.scorableRows, l: artifact.reanchor.legacyRows }))
+  check('⑥ 旧行缺失字段被说明，且判定仍只看新口径',
+    artifact.reanchor.verdict === 'PASS-online' && artifact.reanchor.legacyNote !== null && /旧行 3 条/.test(stdout),
+    String(artifact.reanchor.verdict))
+}
+{
+  // 反向对照：分层方向矛盾 ⇒ L2' 也不许开门
+  const rows = []
+  for (let s = 1; s <= 6; s++) {
+    rows.push(reRow(`a${s}`, 'intervened', { rate: 0.2, turn: 1 }), reRow(`a${s}`, 'intervened', { rate: 0.2, turn: 2 }))
+    rows.push(reRow(`a${s}`, 'control', { rate: 0.2, turn: 3, repeatCorrections: 1 }))
+  }
+  for (const s of ['b1', 'b2']) rows.push(reRow(s, 'intervened', { rate: 0.5, repeatCorrections: 1 }))
+  for (const s of ['b3', 'b4']) rows.push(reRow(s, 'control', { rate: 0.5 }))
+  const { artifact } = run(rows)
+  check("⑥ 反向对照：L2' 分层矛盾 ⇒ INSUFFICIENT",
+    artifact.reanchor.verdict === 'INSUFFICIENT' && /分层/.test(artifact.reanchor.verdictReason),
+    `${artifact.reanchor.verdict}（${artifact.reanchor.verdictReason}）`)
+}
 rmSync(dir, { recursive: true, force: true })
 console.log(`\n${pass} pass, ${fail} fail`)
 process.exit(fail === 0 ? 0 : 1)
