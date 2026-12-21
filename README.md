@@ -35,6 +35,12 @@ structurally unreachable has been removed (slim rewrite, `ablation-log.md`
      in the recency position, once per session, with a randomized control
      arm. It does not predict; it responds to confirmed problems.
 
+A 2026-12-21 online A/B closeout (see
+`docs/experiment-closeout-2026-12-21.md`) found insufficient samples for both
+reminders and no positive evidence for L2'; randomized control arms were ended.
+Package defaults remain OFF (opt-in); deployments may keep a reminder always-on by
+setting its control rate to 0.
+
 No rollback, no capability layer, no delivery gates, no fact mirrors: those
 families were deleted after measurement (P1 −0.25 p=0.890; Q1' 0.00 p=1.000;
 ark anchoring A/B −2.6 p=0.254; lexicon buckets do not move scores). The
@@ -123,3 +129,4 @@ installed twice.
 - `docs/` — historical design documents (kept for reference)
 - `docs/store-compatibility.md` — declared DSH release compatibility plus the
   disposable-Profile install/start/uninstall evidence behind it
+- `docs/experiment-closeout-2026-12-21.md` — 2026-12-21 L1/L2' A/B closeout summary and decisions
